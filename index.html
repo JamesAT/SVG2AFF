@@ -950,6 +950,15 @@
     // Distinct color palette for Layer Color Coding Badges
     const LAYER_COLORS = ['#7654ff', '#00f2ff', '#ff007f', '#00ff66', '#ffb703', '#fb8500', '#9d4edd', '#48cae4'];
 
+    // Okabe-Ito palette, used while Colorblind mode is on
+    const CB_LAYER_COLORS = ['#0072B2', '#E69F00', '#009E73', '#D55E00', '#CC79A7', '#56B4E9', '#F0E442', '#999999'];
+    function layerColor(layer, idx) {
+        const own = layer.color || LAYER_COLORS[idx % LAYER_COLORS.length];
+        if (!isColorblind) return own;
+        const i = LAYER_COLORS.indexOf(own);
+        return CB_LAYER_COLORS[(i < 0 ? idx : i) % CB_LAYER_COLORS.length];
+    }
+
     // Global Preferences & App State
     let appSettings = {
         inactiveOpacity: 0.40,
@@ -1733,7 +1742,7 @@
             item.className = 'layer-item' + (l.id === activeLayerId ? ' active' : '');
             item.onclick = () => setActiveLayer(l.id);
 
-            const colorHex = l.color || LAYER_COLORS[idx % LAYER_COLORS.length];
+            const colorHex = layerColor(l, idx);
             const lineRes = buildAffTextForLayer(l);
             const lineCount = lineRes.lines.length;
 
@@ -1918,8 +1927,19 @@
             colorblind: colorblindToggle.checked,
             tooltips: tooltipsEnabled,
             theme: themeSelect.value,
-            appSettings: appSettings
+            customTheme: Object.fromEntries(CUSTOM_THEME_FIELDS.map(id => [id, document.getElementById(id).value])),
+            appSettings: { ...appSettings }
         };
+    }
+
+    const CUSTOM_THEME_FIELDS = ['customThemeName', 'customThemeMode', 'customAccent', 'customBg', 'customCard', 'customPlayfield', 'customText'];
+
+    // Undo/redo leaves view preferences and colour-picker values alone
+    function getHistorySnapshot() {
+        const s = getFullSnapshot();
+        delete s.appSettings;
+        delete s.customTheme;
+        return s;
     }
 
     function applyFullSnapshot(s) {
@@ -1950,6 +1970,9 @@
         }
         if (typeof s.tooltips === 'boolean') {
             setTooltipsEnabled(s.tooltips);
+        }
+        if (s.customTheme) {
+            CUSTOM_THEME_FIELDS.forEach(id => { if (s.customTheme[id] !== undefined) document.getElementById(id).value = s.customTheme[id]; });
         }
         if (s.theme) {
             themeSelect.value = s.theme;
@@ -2014,14 +2037,11 @@
                 localStorage.removeItem('svgToAff_saved_themes_v1');
             } catch(e){}
 
-            undoStack = [];
-            redoStack = [];
-            preGestureSnapshot = null;
-            layerIdCounter = 1;
-            savedCustomThemes = {};
-
-            renderSavedThemesDropdown();
-            factoryResetState();
+            clearTimeout(autosaveTimer);
+            clearTimeout(affDebounceTimer);
+            // stop some browsers restoring old form values, then start clean
+            document.querySelectorAll('input, select, textarea').forEach(el => el.setAttribute('autocomplete', 'off'));
+            location.reload();
         }
     }
 
@@ -2035,12 +2055,12 @@
 
     let gestureKind = 'manual';
     function commitUndoSnapshot(kind) {
-        if (!preGestureSnapshot) { preGestureSnapshot = getFullSnapshot(); gestureKind = kind || 'manual'; }
+        if (!preGestureSnapshot) { preGestureSnapshot = getHistorySnapshot(); gestureKind = kind || 'manual'; }
     }
 
     function pushUndoIfChanged() {
         if (!preGestureSnapshot) return;
-        const current = getFullSnapshot();
+        const current = getHistorySnapshot();
         if (JSON.stringify(current) !== JSON.stringify(preGestureSnapshot)) {
             undoStack.push(preGestureSnapshot);
             if (undoStack.length > MAX_UNDO) undoStack.shift();
@@ -2053,7 +2073,7 @@
     function undo() {
         if (undoStack.length === 0) return;
         preGestureSnapshot = null;
-        redoStack.push(getFullSnapshot());
+        redoStack.push(getHistorySnapshot());
         applyFullSnapshot(undoStack.pop());
         scheduleAutosave();
     }
@@ -2061,7 +2081,7 @@
     function redo() {
         if (redoStack.length === 0) return;
         preGestureSnapshot = null;
-        undoStack.push(getFullSnapshot());
+        undoStack.push(getHistorySnapshot());
         applyFullSnapshot(redoStack.pop());
         scheduleAutosave();
     }
@@ -2171,7 +2191,7 @@
     const canvas3d = document.getElementById('canvas3d');
     const ctx3d = canvas3d.getContext('2d');
     let viewMode = '2d';
-    let planeZ = 0, playing3D = false, lastPlayTs = 0;
+    let planeZ = 0, playing3D = false, lastPlayTs = 0, playRaf = 0;
     let drag3d = null;
     let bbox3 = null;   // screen box of the active layer in the 3D view (transform gizmo)
     const cam3d = { mode: 'game', tx: 0, ty: 0, tz: 0, yaw: 0, pd: 16.35, dist: 48, ortho: { ox: 0, oy: 2.7, ppu: 30 } };
@@ -2426,7 +2446,8 @@
     function togglePlay3D() {
         playing3D = !playing3D;
         syncViewToolbarUI();
-        if (playing3D) { lastPlayTs = 0; requestAnimationFrame(playStep3D); }
+        cancelAnimationFrame(playRaf);
+        if (playing3D) { lastPlayTs = 0; playRaf = requestAnimationFrame(playStep3D); }
     }
     function playStep3D(ts) {
         if (!playing3D || viewMode !== '3d') { playing3D = false; syncViewToolbarUI(); return; }
@@ -2438,7 +2459,7 @@
         document.getElementById('planeDepth').value = planeZ;
         document.getElementById('v_depth').innerText = planeZ.toFixed(1);
         render();
-        requestAnimationFrame(playStep3D);
+        playRaf = requestAnimationFrame(playStep3D);
     }
 
     function withAlpha(color, a) {
@@ -2816,7 +2837,7 @@
         targetLayers.forEach((layer, idx) => {
             if (!layerIsShown(layer)) return;
             const isActive = layer.id === active.id;
-            const col = appSettings.colorCodedLayers ? (layer.color || LAYER_COLORS[idx % LAYER_COLORS.length]) : themeColors.path;
+            const col = appSettings.colorCodedLayers ? layerColor(layer, idx) : themeColors.path;
             const alpha = isActive ? 1 : appSettings.inactiveOpacity;
             const polys = getExportPolylines(layer);
             g.save();
@@ -2951,9 +2972,10 @@
 
     function resetScaleEqual() {
         commitUndoSnapshot();
+        const a = getActiveLayer();
+        a.scaleX = a.scaleY = 0.05;
         scaleXInput.value = 0.05;
         scaleYInput.value = 0.05;
-        updateActiveLayerFromUI();
         scheduleRender();
         pushUndoIfChanged();
     }
@@ -2975,7 +2997,9 @@
      flipXCheck, flipYCheck, aspectCompCheck, snapXCheck, linkScale, stepsInput, simplifyInput, baseTimeInput, themeSelect, svgInput]
         .forEach(el => {
             if (el.type === 'range' || el.type === 'checkbox') {
-                el.addEventListener('pointerdown', () => commitUndoSnapshot('pointer'));
+                // listen on the wrapping <label> too, so clicking a checkbox's text is undoable
+                const hit = (el.closest && el.closest('label')) || el;
+                hit.addEventListener('pointerdown', () => commitUndoSnapshot('pointer'));
                 el.addEventListener('keydown', e => { if (e.key.startsWith('Arrow') || e.key === ' ' || e.key === 'Home' || e.key === 'End' || e.key === 'PageUp' || e.key === 'PageDown') commitUndoSnapshot('pointer'); });
                 el.addEventListener('change', pushUndoIfChanged);
             } else {
@@ -3036,6 +3060,7 @@
     function toggleColorblindMode(enabled) {
         isColorblind = enabled;
         refreshThemeColors();
+        renderLayerListUI();
         scheduleRender();
     }
 
@@ -3137,7 +3162,6 @@
 
             let lc = cmd.toLowerCase();
             let rel = (cmd === lc);
-            if (lc === 'm' && !started) rel = false;   // first moveto is always absolute
             while (true) {
                 skip();
                 if (i >= n || /[A-Za-z]/.test(d[i])) break;
@@ -3183,6 +3207,43 @@
         return subs;
     }
 
+    // Lengths along a subpath where the direction turns sharply (these points must be sampled exactly)
+    function findCorners(pathStr, total) {
+        const cmds = pathStr.split(/(?=[MLHVCSQTAZ])/);
+        const ends = [0];
+        for (let k = 2; k <= cmds.length; k++) {
+            pathHelper.setAttribute('d', cmds.slice(0, k).join(''));
+            const l = Math.min(total, pathHelper.getTotalLength());
+            if (l - ends[ends.length - 1] > total * 1e-6) ends.push(l);
+        }
+        pathHelper.setAttribute('d', pathStr);
+        const at = l => pathHelper.getPointAtLength(l);
+        const corners = [];
+        for (let i = 1; i < ends.length - 1; i++) {
+            const l = ends[i];
+            const e = Math.min(total * 1e-3, (l - ends[i - 1]) / 2, (ends[i + 1] - l) / 2);
+            const a = at(l - e), b = at(l), c = at(l + e);
+            let turn = Math.abs(Math.atan2(c.y - b.y, c.x - b.x) - Math.atan2(b.y - a.y, b.x - a.x));
+            if (turn > Math.PI) turn = 2 * Math.PI - turn;
+            if (turn > 20 * Math.PI / 180) corners.push(l);
+        }
+        return corners;
+    }
+
+    // Sample positions: about "steps" segments, shared out between corners by length
+    function sampleLengths(pathStr, total, steps) {
+        const stops = [0, ...findCorners(pathStr, total), total];
+        const spans = stops.slice(1).map((end, i) => ({ a: stops[i], len: end - stops[i] }));
+        spans.forEach(sp => { sp.n = Math.max(1, Math.floor(sp.len / total * steps)); });
+        let left = steps - spans.reduce((sum, sp) => sum + sp.n, 0);
+        while (left-- > 0) {
+            spans.reduce((best, sp) => sp.len / sp.n > best.len / best.n ? sp : best).n++;
+        }
+        const out = [0];
+        spans.forEach(sp => { for (let i = 1; i <= sp.n; i++) out.push(sp.a + sp.len * i / sp.n); });
+        return out;
+    }
+
     function ensureLayerPathCache(layer) {
         if (!layer) return;
         if (layer.rawPathCache) return;
@@ -3225,8 +3286,8 @@
                 }
 
                 const pts = [];
-                for (let i = 0; i <= subSteps; i++) {
-                    const p = pathHelper.getPointAtLength((i / subSteps) * subLen);
+                for (const at of sampleLengths(item.d, subLen, subSteps)) {
+                    const p = pathHelper.getPointAtLength(at);
                     pts.push({ x: p.x, y: p.y });
                     minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
                     minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
@@ -3249,8 +3310,11 @@
     }
 
     function handleSamplingModeChange(mode) {
-        commitUndoSnapshot();
         const active = getActiveLayer();
+        const select = document.getElementById('samplingModeSelect');
+        if (active) select.value = active.uniformResample ? 'uniform' : 'fixed';   // snapshot the OLD value
+        commitUndoSnapshot();
+        select.value = mode;
         if (active) {
             active.uniformResample = (mode === 'uniform');
         }
@@ -3420,7 +3484,7 @@
         });
     }
 
-    function transformPoint3D(rawX, rawY, center, sx, sy, roll, pitch, yaw, flipX, flipY, ox, oy, yMul) {
+    function transformPoint3D(rawX, rawY, center, sx, sy, roll, pitch, yaw, flipX, flipY, ox, oy, yMul, depth) {
         let lx = (rawX - center.x) * sx;
         let ly = (rawY - center.y) * sy;
 
@@ -3444,8 +3508,8 @@
         let yy = py;
         let yz = -px * sinY + pz * cosY;
 
-        const fixedDepth = 500;
-        const scalePerspective = fixedDepth / (fixedDepth + yz);
+        // camera distance is proportional to the shape's size, so tilt looks the same at any scale
+        const scalePerspective = depth / (depth + yz);
         const projX = yx * scalePerspective;
         const projY = yy * scalePerspective;
 
@@ -3471,10 +3535,12 @@
         const oy = layer.offsetY ?? 0.5;
         const yMul = layer.aspectComp ? ARC.X_UNIT / ARC.Y_UNIT : 1;
 
+        const radius = 0.5 * Math.hypot((layer.cachedBboxWidth || 0) * sx, (layer.cachedBboxHeight || 0) * sy);
+        const depth = Math.max(3 * radius, 1e-6);
         const result = [];
         (layer.rawPathCache || []).forEach(pts => {
             if (!pts.length) return;
-            result.push(pts.map(p => transformPoint3D(p.x, p.y, center, sx, sy, roll, pitch, yaw, layer.flipX, layer.flipY, ox, oy, yMul)));
+            result.push(pts.map(p => transformPoint3D(p.x, p.y, center, sx, sy, roll, pitch, yaw, layer.flipX, layer.flipY, ox, oy, yMul, depth)));
         });
         layer.lastTransformed = result;
         return result;
@@ -3521,7 +3587,7 @@
 
             let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
             const isActive = layer.id === active.id;
-            const colorHex = layer.color || LAYER_COLORS[layerIdx % LAYER_COLORS.length];
+            const colorHex = layerColor(layer, layerIdx);
 
             ctx.save();
             ctx.strokeStyle = appSettings.colorCodedLayers ? colorHex : themeColors.path;
@@ -3759,6 +3825,7 @@
     document.addEventListener('keydown', e => {
         const arrowKeys = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'];
         if (!arrowKeys.includes(e.key)) return;
+        if (e.altKey || e.ctrlKey || e.metaKey) return;   // Alt+Up/Down switches layers
         const el = document.activeElement;
         // Let text fields, dropdowns and sliders keep their native arrow-key behaviour
         if (isTextEntry(el) || (el && (el.tagName === 'SELECT' || (el.tagName === 'INPUT' && el.type === 'range')))) return;
@@ -3801,8 +3868,8 @@
             const tag = el.tagName.toLowerCase();
             let d = '';
             if (tag === 'path') {
-                // The first moveto of a path is always absolute, even if written as "m"
-                d = (el.getAttribute('d') || '').trim().replace(/^m/, 'M');
+                // A leading "m" is absolute within its own <path>: restart from 0,0 so joining paths can't offset it
+                d = (el.getAttribute('d') || '').trim().replace(/^m/, 'M0 0 m');
             } else if (tag === 'rect') {
                 const x = n(el, 'x'), y = n(el, 'y'), w = n(el, 'width'), h = n(el, 'height');
                 let rx = el.hasAttribute('rx') ? n(el, 'rx') : n(el, 'ry');
